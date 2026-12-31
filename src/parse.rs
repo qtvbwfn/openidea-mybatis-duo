@@ -56,6 +56,7 @@ pub struct JavaMethod {
     pub sql_annotation: bool,
     /// Raw return-type text, e.g. `List<User>` or `void`.
     pub return_type: String,
+    /// SQL parameters only, excluding MyBatis' RowBounds and ResultHandler.
     pub params: Vec<JavaParam>,
     /// `default` / `static` methods take no XML statement.
     pub default_method: bool,
@@ -564,7 +565,32 @@ fn param_value(_text: &str, seg_start: usize, seg: &str) -> Option<(String, (usi
     None
 }
 
-fn parse_param(text: &str, from: usize, to: usize) -> Option<JavaParam> {
+/// MyBatis skips these before counting SQL parameters or inspecting @Param.
+/// Require package evidence: user types can have the same simple names.
+fn is_special_param(ty: &str, imports: &JavaImports, pkg: &str) -> bool {
+    const SESSION: &str = "org.apache.ibatis.session";
+    let raw = if ty.ends_with('>') {
+        ty.split('<').next().unwrap_or(ty).trim_end()
+    } else {
+        ty
+    };
+    let resolved = imports.exact.get(raw).map_or(raw, String::as_str);
+    match resolved {
+        "org.apache.ibatis.session.ResultHandler" | "org.apache.ibatis.session.RowBounds" => true,
+        "ResultHandler" | "RowBounds" => {
+            pkg == SESSION || imports.wildcards.iter().any(|p| p == SESSION)
+        }
+        _ => false,
+    }
+}
+
+fn parse_param(
+    text: &str,
+    from: usize,
+    to: usize,
+    imports: &JavaImports,
+    pkg: &str,
+) -> Option<JavaParam> {
     let raw = &text[from..to.min(text.len())];
     let seg_start = from + (raw.len() - raw.trim_start().len());
     let mut seg = raw.trim().to_string();
@@ -608,7 +634,7 @@ fn parse_param(text: &str, from: usize, to: usize) -> Option<JavaParam> {
         .map(|(i, _)| i)?;
     let name = seg[name_start..].to_string();
     let mut ty = seg[..name_start].trim().to_string();
-    if ty.is_empty() {
+    if ty.is_empty() || (array_suffix.is_empty() && is_special_param(&ty, imports, pkg)) {
         return None;
     }
     // Varargs: `String... ids` → `String`.
@@ -873,6 +899,7 @@ pub fn parse_java(text: &str) -> Option<MapperInterface> {
             _ => {}
         }
     }
+    let imports = collect_imports(&masked);
     let mut methods = Vec::new();
     for span in find_method_spans(&masked, &decl, body_to) {
         let masked_sig = String::from_utf8_lossy(&masked[span.sig_start..span.sig_end]).to_string();
@@ -884,7 +911,7 @@ pub fn parse_java(text: &str) -> Option<MapperInterface> {
             .any(|w| w == "default" || w == "static");
         let mut params = Vec::new();
         for (from, to) in split_params(&masked, span.paren_open + 1, span.paren_close) {
-            if let Some(p) = parse_param(text, from, to) {
+            if let Some(p) = parse_param(text, from, to, &imports, &pkg) {
                 params.push(p);
             }
         }
@@ -907,7 +934,7 @@ pub fn parse_java(text: &str) -> Option<MapperInterface> {
         pkg,
         fqn,
         methods,
-        imports: collect_imports(&masked),
+        imports,
     })
 }
 

@@ -407,6 +407,69 @@ public interface UserMapper {
     }
 
     #[test]
+    fn result_handler_is_not_a_sql_parameter() {
+        let iface = parse_java(
+            r#"
+import org.apache.ibatis.session.ResultHandler;
+
+public interface MetricsMapper {
+    void scanDailyMetrics(
+        @Param("start") LocalDateTime start,
+        @Param("end") LocalDateTime end,
+        ResultHandler<Map<String, Object>> handler);
+}
+"#,
+        )
+        .unwrap();
+        let method = &iface.methods[0];
+        assert!(param_annotation_edits(&iface, Some(method)).is_empty());
+        let xml = statement_xml(method, &iface, Kind::Select);
+        assert!(xml.contains("params: #{start}, #{end} -->"), "{xml}");
+    }
+
+    #[test]
+    fn special_params_do_not_change_collection_aliases_or_scalar_edits() {
+        let iface = parse_java(
+            r#"
+import org.apache.ibatis.session.*;
+
+public interface UserMapper {
+    void findAll(List<Long> ids, RowBounds page, ResultHandler<User> handler);
+    void findOne(org.apache.ibatis.session.RowBounds page, long id);
+    void scan(@Param() org.apache.ibatis.session.ResultHandler<User> handler);
+}
+"#,
+        )
+        .unwrap();
+        let edits = param_annotation_edits(&iface, None);
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].2, "@Param(\"id\") ");
+        let xml = statement_xml(&iface.methods[0], &iface, Kind::Select);
+        assert!(xml.contains("params: #{list}"), "{xml}");
+        let scan = statement_xml(&iface.methods[2], &iface, Kind::Select);
+        assert!(!scan.contains("parameterType="), "{scan}");
+    }
+
+    #[test]
+    fn unrelated_types_with_the_same_names_still_need_param() {
+        let iface = parse_java(
+            r#"
+import org.apache.ibatis.session.*;
+import com.example.ResultHandler;
+
+public interface UserMapper {
+    void save(ResultHandler<User> handler, com.example.RowBounds page);
+}
+"#,
+        )
+        .unwrap();
+        let edits = param_annotation_edits(&iface, None);
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert_eq!(edits[0].2, "@Param(\"handler\") ");
+        assert_eq!(edits[1].2, "@Param(\"page\") ");
+    }
+
+    #[test]
     fn single_collection_parameter_keeps_its_default_alias() {
         // A single collection/array parameter is bound by MyBatis under the
         // default aliases (`list`/`collection`/`array`); annotating it with the
